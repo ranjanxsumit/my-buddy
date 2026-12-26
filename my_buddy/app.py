@@ -5,6 +5,7 @@ from __future__ import annotations
 import getpass
 import os
 import queue
+import re
 import sys
 import threading
 import time
@@ -21,17 +22,37 @@ from my_buddy import screen
 from my_buddy import settings as settings_module
 from my_buddy import sign_in
 from my_buddy import windows_integration as windows
+from my_buddy.actions import LABELS, VISIBLE
 from my_buddy.agent import ANSWER, WRITE, BuddyAgent, BuddyError
 from my_buddy.bar import Bar, Pill
 from my_buddy.log import LOG_PATH, log
 from my_buddy.memory import Memory
 from my_buddy.orb import Orb
+from my_buddy.outgoing import Outgoing, SendError, person_name
 from my_buddy.settings import APP_NAME, CONFIG_PATH, Settings
 from my_buddy.voice import PauseDetector, Voice, VoiceError
 
 OPEN_KEY, STOP_KEY = 1, 2
 HOLD_SECONDS = 0.4
 REPLY_SECONDS = 90
+YES = {
+    "yes", "yeah", "yep", "yes please", "yes send", "yes send it", "yes send this", "send",
+    "send it", "send this", "ok send it", "okay send it", "sure", "go ahead", "yes go ahead",
+    "ok", "okay", "yes yes", "yes do it", "confirm", "yes confirm",
+}
+NO = {
+    "no", "nope", "cancel", "stop", "dont", "dont send", "dont send it", "do not send",
+    "do not send it", "no cancel", "no dont", "no dont send it", "no stop", "no no", "wait",
+}
+
+
+def yes_or_no(text: str) -> str:
+    """Only a clear answer counts: "yes but change it" is neither yes nor no."""
+    words = re.sub(r"[^a-z ]", "", text.lower().replace("\u2019", "").replace("-", " "))
+    words = " ".join(words.split()).removesuffix(" buddy")
+    return "yes" if words in YES else "no" if words in NO else ""
+
+
 SIGN_IN_TEXT = "Sign in to Cursor to get started. Your browser will open."
 
 
@@ -46,11 +67,20 @@ class Buddy(QObject):
     heard = Signal(int, str)
     voice_failed = Signal(int, str)
     signed_in = Signal(int, str)
+    action_started = Signal(str)
+    message_ready = Signal(object)
+    message_result = Signal(str, str)
 
     def __init__(self, app: QApplication, settings: Settings) -> None:
         super().__init__()
         self.app, self.settings = app, settings
-        self.agent = BuddyAgent(settings)
+        self.agent = self._new_agent()
+        self.action_started.connect(self.on_action)
+        self.message_ready.connect(self.on_message_ready)
+        self.message_result.connect(self.on_message_result)
+        self.message: Outgoing | None = None  # Waiting for the user's yes.
+        self.asked_again = 0
+        self.acted = self.quiet = False
         self.voice = Voice(settings.voice_model)
         self.memory = Memory()
         self.question = self.kind = ""
@@ -94,6 +124,7 @@ class Buddy(QObject):
         self.bar.mic_released.connect(self.mic_released)
         self.bar.sign_in_clicked.connect(self.start_sign_in)
         self.bar.paste_key_clicked.connect(self.ask_for_key)
+        self.bar.send_clicked.connect(self.send_message)
         self.replied_kind.connect(self.on_kind)
         self.replied_text.connect(self.on_text)
         self.replied_done.connect(self.on_done)
@@ -106,6 +137,12 @@ class Buddy(QObject):
         self.hotkeys = windows.Hotkeys()
         app.installNativeEventFilter(self.hotkeys)
         self._build_tray()
+
+    def _new_agent(self) -> BuddyAgent:
+        agent = BuddyAgent(self.settings)
+        agent.on_action = self.action_started.emit
+        agent.on_message = self.message_ready.emit
+        return agent
 
     # --- tray ---
 
@@ -383,7 +420,7 @@ class Buddy(QObject):
         self._forget()
 
     def _forget(self) -> None:
-        self.image = self.sent_image = None
+        self.image = self.sent_image = self.message = None
         self.reply_timer.stop()
         self.busy = False
         self.draft = ""
@@ -394,6 +431,9 @@ class Buddy(QObject):
     # --- asking ---
 
     def submit(self, text: str) -> None:
+        if self.message:
+            self.on_confirm_answer(text)
+            return
         if self.busy or self.recording:
             return
         if self.mode == "name":
@@ -412,6 +452,7 @@ class Buddy(QObject):
             return
         self.busy = True
         self.question, self.kind = text, ""
+        self.acted = self.quiet = False
         self.asked_at = time.monotonic()
         self.reply_timer.start()
         log.info("Asked (%d characters)", len(text))
@@ -448,13 +489,29 @@ class Buddy(QObject):
         except Exception as error:  # A worker error must never vanish silently.
             self.failed.emit(turn, f"Something went wrong: {error}", False)
 
+    def on_action(self, name: str) -> None:
+        if not self.busy:
+            return
+        self.reply_timer.start()  # It is working, so give it more time.
+        self.acted = self.acted or name in VISIBLE
+        label = LABELS[name]
+        if self.bar.isVisible():
+            self.bar.input.clear()
+            self.bar.input.setPlaceholderText(label)
+        else:
+            self.pill.show_text(label, buddy.THINKING, self.area)
+
     def on_kind(self, turn: int, kind: str) -> None:
         if turn != self.turn:
             return
         self.reply_timer.stop()
         log.info("Reply started: %s after %.1fs", kind, time.monotonic() - self.asked_at)
-        self.kind = kind
+        self.kind, self.draft = kind, ""
         self._remember()
+        # After opening something, a short label is enough and does not cover it.
+        self.quiet = (self.acted or self.message is not None) and kind == ANSWER
+        if self.quiet:
+            return
         if kind == ANSWER:
             self._bring_back_bar()
             self.bar.start_answer()
@@ -481,7 +538,7 @@ class Buddy(QObject):
         self.draft += text
         if self.typing is not None:
             self.typing.put(text)
-        elif not self.interrupted:
+        elif not self.interrupted and not self.quiet:
             self.bar.add_text(text)
 
     def on_done(self, turn: int) -> None:
@@ -490,10 +547,25 @@ class Buddy(QObject):
         self.busy = False
         self.reply_timer.stop()
         log.info("Reply complete after %.1fs", time.monotonic() - self.asked_at)
+        if self.message:
+            self.draft, self.quiet = "", False
+            self.ask_to_send()
+            return
         if self.typing is not None:
             self.typing.put(None)
         elif self.interrupted:
             self._show_interrupted_draft()
+        elif self.quiet and self.draft:
+            text, self.quiet = self.draft.strip(), False
+            self.last_answer = (text, False)
+            if len(text) <= 130 and "\n" not in text:
+                self.close()
+                self.pill.show_text(re.sub(r"[*`]", "", text), buddy.DONE, self.area, 4500)
+            else:
+                self._bring_back_bar()
+                self.bar.start_answer()
+                self.bar.add_text(text)
+                self.bar.finish_answer()
         elif not self.draft:
             self._bring_back_bar()
             self.bar.show_message("I got an empty reply. Please try again.")
@@ -525,7 +597,7 @@ class Buddy(QObject):
     def _no_reply(self) -> None:
         """Give up on a reply that never comes, so that Buddy cannot stay stuck."""
         old_agent, old_worker = self.agent, self.worker
-        self.agent = BuddyAgent(self.settings)
+        self.agent = self._new_agent()
         self.worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="buddy")
 
         def clean_up() -> None:
@@ -609,6 +681,78 @@ class Buddy(QObject):
         self.bar.add_text(draft)
         self.bar.finish_answer()
 
+    # --- sending a message, only after a clear yes ---
+
+    def on_message_ready(self, message: Outgoing) -> None:
+        if self.busy:  # Otherwise the user has closed Buddy in the meantime.
+            self.message = message
+
+    def ask_to_send(self) -> None:
+        self._bring_back_bar()
+        self.bar.show_confirm(self.message.summary())
+        self.asked_again = 0
+        self._listen_for_answer()
+
+    def _listen_for_answer(self) -> None:
+        try:
+            self.voice.start()
+        except VoiceError:
+            self.bar.input.setPlaceholderText('Click Send, or type "yes" or "no"')
+            return
+        self.recording = True
+        self.pressed_at = time.monotonic()
+        self.pause = PauseDetector(silence=0.9, give_up=8)
+        self.bar.set_listening(True, 'Say "yes" to send, or "no"')
+        self.listen_timer.start()
+
+    def on_confirm_answer(self, text: str) -> None:
+        answer = yes_or_no(text)
+        log.info("Confirmation: %s", answer or "unclear")
+        if answer == "yes":
+            self.send_message()
+        elif answer == "no":
+            self._do_not_send()
+        elif self.asked_again < 1 and text:
+            self.asked_again += 1
+            self._listen_for_answer()
+        else:
+            self.bar.set_listening(False, 'Not sent yet. Click Send, or type "yes" or "no"')
+
+    def _do_not_send(self) -> None:
+        text = self.message.if_not_sent if self.message else "Not sent"
+        self.close()
+        self.pill.show_text(text, buddy.IDLE, self.area, 3000)
+
+    def send_message(self) -> None:
+        if not self.message:
+            return
+        message, self.message = self.message, None  # It can only go out once.
+        self.close()
+        self.pill.show_text(f"Sending to {person_name(message.person)}...", buddy.THINKING, self.area)
+        threading.Thread(target=self._send_message, args=(message,), daemon=True).start()
+
+    def _send_message(self, message: Outgoing) -> None:
+        problem = ""
+        try:
+            message.send()
+        except SendError as error:
+            problem = str(error)
+        except Exception as error:
+            log.error("%s: %s", message.app, type(error).__name__)
+            problem = f"Something went wrong. Check in {message.app} whether it was sent."
+        self.message_result.emit(message.person, problem)
+
+    def on_message_result(self, person: str, problem: str) -> None:
+        log.info("Message: %s", "not confirmed as sent" if problem else "sent")
+        if not problem:
+            text = f"Sent to {person_name(person)}"
+            self.pill.show_text(text, buddy.DONE, self.area, 3000)
+            return
+        self.pill.hide()
+        if not self.bar.isVisible() and not self.orb.isVisible():
+            self._show_bar(activate=False)
+            self.bar.show_message(problem)
+
     # --- the listening ring ---
 
     def _start_listening(self) -> None:
@@ -629,6 +773,11 @@ class Buddy(QObject):
 
     def _follow_voice(self) -> None:
         self.orb.set_level(self.voice.level)
+        if self.message:
+            if self.pause.feed(self.voice.level, time.monotonic()):
+                self.listen_timer.stop()
+                self._stop_recording()
+            return
         if self.pause.feed(self.voice.level, time.monotonic()):
             # Also after "nothing": a very quiet voice may still give words.
             self._finish_listening()
@@ -711,6 +860,10 @@ class Buddy(QObject):
             return
         self.transcribing = False
         log.info("Heard %d characters", len(text))
+        if self.message:
+            self.bar.set_listening(False)
+            self.on_confirm_answer(text)
+            return
         if self.orb.isVisible():
             if text:
                 self.submit(text)

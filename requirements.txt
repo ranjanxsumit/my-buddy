@@ -6,3 +6,4 @@ comtypes==1.5.1
 sounddevice==0.5.6
 numpy==2.4.6
 faster-whisper==1.2.1
+pypdf==7.4.2

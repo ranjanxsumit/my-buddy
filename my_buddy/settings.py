@@ -24,6 +24,7 @@ class Settings:
     silence_seconds: float = 2.0
     start_with_windows: bool = True
     remember: bool = True
+    actions: bool = True  # Open apps and files, read files, control music.
     # In these apps plain Enter sends the message, so new lines use Shift+Enter.
     chat_apps: list[str] = field(
         default_factory=lambda: [

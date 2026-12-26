@@ -24,6 +24,7 @@ from my_buddy import app as app_module  # noqa: E402
 from my_buddy import screen  # noqa: E402
 from my_buddy.agent import pick_model  # noqa: E402
 from my_buddy.memory import Memory  # noqa: E402
+from my_buddy.outgoing import Outgoing  # noqa: E402
 from my_buddy.settings import Settings  # noqa: E402
 from my_buddy.voice import PauseDetector, VoiceError  # noqa: E402
 
@@ -328,6 +329,92 @@ class Flows(unittest.TestCase):
         self.assertEqual(result, "done")  # The 1.5 s gap did not end it.
         self.assertAlmostEqual(at, 7.5, delta=0.2)
         self.assertEqual(run([0.2] * 200)[0], "nothing")  # A steady fan is not speech.
+
+    # --- messages: nothing may go out without a clear yes ---
+
+    def prepare_message(self):
+        """Ask for a message and stop where Buddy waits for the user's answer."""
+        def ask(agent, key, text, context, image, on_kind, on_text, memory=""):
+            agent.on_action("teams_message")
+            agent.on_message(Outgoing("Teams", "Doe, Jane (JDOE)", "I am running late", self.sent))
+            on_kind("ANSWER")
+            on_text("Sent!")  # Whatever the model claims must not matter.
+
+        self.sent = mock.Mock()
+        self.buddy.voice = mock.Mock(level=0.0)
+        self.buddy.voice.transcribe.return_value = ""
+        with mock.patch.object(FakeAgent, "ask", ask):
+            self.ask("message jane that i am running late", "ANSWER", [])
+            self.wait(lambda: self.buddy.bar.send_button.isVisibleTo(self.buddy.bar))
+        shown = self.buddy.bar.answer.toPlainText()
+        self.assertIn("Doe, Jane (JDOE)", shown)
+        self.assertIn("I am running late", shown)
+        self.assertNotIn("Sent!", shown)
+        self.sent.assert_not_called()
+
+    def settle(self):
+        end = time.time() + 0.3
+        while time.time() < end:
+            qt.processEvents()
+
+    def test_saying_yes_sends_once(self):
+        self.prepare_message()
+        self.buddy.on_heard(self.buddy.turn, "Yes.")
+        self.wait(lambda: self.sent.called)
+        self.buddy.send_message()
+        self.settle()
+        self.sent.assert_called_once_with()
+
+    def test_clicking_send_sends(self):
+        self.prepare_message()
+        self.buddy.bar.send_button.click()
+        self.wait(lambda: self.sent.called)
+
+    def test_no_escape_and_silence_do_not_send(self):
+        for answer in ("No.", "escape", "silence", "Yes, but change it to ten minutes"):
+            with self.subTest(answer):
+                self.prepare_message()
+                if answer == "escape":
+                    self.buddy.bar.dismissed.emit()
+                elif answer == "silence":
+                    self.buddy.on_heard(self.buddy.turn, "")
+                else:
+                    self.buddy.on_heard(self.buddy.turn, answer)
+                self.settle()
+                self.sent.assert_not_called()
+                self.buddy.close()
+                self.assertIsNone(self.buddy.message)
+
+    def test_only_clear_answers_count(self):
+        for text in ("Yes.", "Yes, send it.", "OK", "Go ahead!", "yes buddy"):
+            self.assertEqual(app_module.yes_or_no(text), "yes", text)
+        for text in ("No", "Don\u2019t send it", "Cancel."):
+            self.assertEqual(app_module.yes_or_no(text), "no", text)
+        for text in ("", "Thank you.", "yesterday", "yes but not now", "you", "not yes"):
+            self.assertEqual(app_module.yes_or_no(text), "", text)
+
+    def test_opening_an_app_ends_with_a_short_label(self):
+        def ask(agent, key, text, context, image, on_kind, on_text, memory=""):
+            agent.on_action("open_app")
+            on_kind("ANSWER")
+            on_text("Opened **Spotify**.")
+
+        with mock.patch.object(FakeAgent, "ask", ask):
+            self.ask("open spotify", "ANSWER", [])
+            self.wait(lambda: self.buddy.pill.label.text() == "Opened Spotify.")
+        self.assertFalse(self.buddy.bar.isVisible())
+        self.assertEqual(self.typed, "")
+
+    def test_reading_a_file_shows_the_findings(self):
+        def ask(agent, key, text, context, image, on_kind, on_text, memory=""):
+            agent.on_action("read_file")
+            on_kind("ANSWER")
+            on_text("The file lists three tasks.")
+
+        with mock.patch.object(FakeAgent, "ask", ask):
+            self.ask("read my notes", "ANSWER", [])
+            self.wait(self.idle)
+        self.assertIn("three tasks", self.buddy.bar.answer.toPlainText())
 
     def test_bar_hides_when_switching_app(self):
         self.ask("explain", "ANSWER", ["An answer."])

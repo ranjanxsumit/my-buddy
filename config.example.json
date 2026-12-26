@@ -10,6 +10,7 @@
   "silence_seconds": 2.0,
   "start_with_windows": true,
   "remember": true,
+  "actions": true,
   "chat_apps": [
     "teams",
     "slack",

@@ -174,6 +174,33 @@ def find_target(chat_apps: list[str]) -> Target:
     return Target(hwnd, title, app, ok, reason, chat)
 
 
+def window_title(hwnd: int) -> str:
+    return _window_text(hwnd, user32.GetWindowTextW) if hwnd else ""
+
+
+def program_name(hwnd: int) -> str:
+    return _process(hwnd)[0] if hwnd else ""
+
+
+def find_windows(program: str) -> list[int]:
+    """All visible windows with a title that belong to a program."""
+    found: list[int] = []
+
+    @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+    def check(hwnd, _):
+        if (user32.IsWindowVisible(wintypes.HWND(hwnd)) and window_title(hwnd)
+                and program_name(hwnd).lower() == program):
+            found.append(hwnd)
+        return True
+
+    user32.EnumWindows(check, 0)
+    return found
+
+
+def find_window(program: str) -> int:
+    return next(iter(find_windows(program)), 0)
+
+
 # --- Screenshot -----------------------------------------------------------
 
 
@@ -241,6 +268,11 @@ def _key(vk: int = 0, scan: int = 0, flags: int = 0) -> _Input:
 def _send(keys: list[_Input]) -> bool:
     array = (_Input * len(keys))(*keys)
     return user32.SendInput(len(keys), array, ctypes.sizeof(_Input)) == len(keys)
+
+
+def press_key(vk: int) -> None:
+    _send([_key(vk), _key(vk, flags=_KEY_UP)])
+    time.sleep(0.03)
 
 
 def _modifier_held() -> bool:

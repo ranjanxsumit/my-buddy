@@ -153,6 +153,7 @@ class Bar(_Panel):
     mic_released = Signal()
     sign_in_clicked = Signal()
     paste_key_clicked = Signal()
+    send_clicked = Signal()
 
     def __init__(self) -> None:
         super().__init__()
@@ -205,10 +206,16 @@ class Bar(_Panel):
         self.sign_in_button.clicked.connect(self.sign_in_clicked)
         self.paste_button = QPushButton("Paste a key")
         self.paste_button.clicked.connect(self.paste_key_clicked)
+        self.send_button = QPushButton("Send")
+        self.send_button.setObjectName("primary")
+        self.send_button.clicked.connect(self.send_clicked)
+        self.cancel_button = QPushButton("Don't send")
+        self.cancel_button.clicked.connect(self.dismissed)
         footer = QHBoxLayout()
         footer.setSpacing(8)
         footer.addWidget(self.note, 1)
-        for button in (self.paste_button, self.sign_in_button, self.copy_button):
+        for button in (self.paste_button, self.sign_in_button, self.copy_button,
+                       self.cancel_button, self.send_button):
             button.setAutoDefault(False)
             footer.addWidget(button)
 
@@ -330,8 +337,19 @@ class Bar(_Panel):
         if self.isActiveWindow():
             self.input.setFocus()
 
-    def _footer(self, note: str, copy: bool = False, sign_in: bool = False) -> None:
-        self._has_footer = bool(note or copy or sign_in)
+    def show_confirm(self, text: str) -> None:
+        """Show a message exactly as it will be sent, and ask."""
+        self._text, self._plain = text, True
+        self.answer.setPlainText(text)
+        self._footer("", confirm=True)
+        self._ready('Say "yes" to send, or "no"')
+        self.face.set_mood(buddy.LISTENING)
+
+    def _footer(self, note: str, copy: bool = False, sign_in: bool = False,
+                confirm: bool = False) -> None:
+        self._has_footer = bool(note or copy or sign_in or confirm)
+        self.send_button.setVisible(confirm)
+        self.cancel_button.setVisible(confirm)
         self.note.setText(note)
         self.note.setVisible(self._has_footer)
         self.copy_button.setText("Copy")

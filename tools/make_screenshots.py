@@ -18,6 +18,7 @@ from PySide6.QtWidgets import QApplication  # noqa: E402
 from my_buddy import buddy  # noqa: E402
 from my_buddy.bar import Bar, Pill  # noqa: E402
 from my_buddy.orb import Orb  # noqa: E402
+from my_buddy.outgoing import Outgoing  # noqa: E402
 from my_buddy.settings import Settings  # noqa: E402
 
 OUT = ROOT / "docs" / "images"
@@ -99,6 +100,11 @@ def main() -> None:
     )
     bar.finish_answer()
     save("explaining.png", desktop(), bar)
+
+    bar.open(GREETING, AREA, activate=False)
+    message = Outgoing("Teams", "Sam (example)", "I'm running ten minutes late.", lambda: None)
+    bar.show_confirm(message.summary())
+    save("confirming.png", desktop(), bar)
     print("Saved", ", ".join(sorted(p.name for p in OUT.glob("*.png"))))
 
 
