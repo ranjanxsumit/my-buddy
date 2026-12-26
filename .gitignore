@@ -1,0 +1,16 @@
+# Python
+.venv*/
+__pycache__/
+*.pyc
+
+# Personal settings and keys
+config.json
+.env
+.env.*
+*.key
+*.pem
+
+# Local data and logs
+*.log
+history.bin
+about_me.md

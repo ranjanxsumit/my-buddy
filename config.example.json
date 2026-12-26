@@ -1,0 +1,24 @@
+{
+  "name": "",
+  "greeting": "What can I help you with today, {name}?",
+  "shortcut": "Alt+Space",
+  "model": "Claude Opus 5.5",
+  "effort": "high",
+  "voice_model": "base.en",
+  "voice_auto_send": true,
+  "open_with": "voice",
+  "silence_seconds": 2.0,
+  "start_with_windows": true,
+  "remember": true,
+  "chat_apps": [
+    "teams",
+    "slack",
+    "discord",
+    "whatsapp",
+    "telegram",
+    "claude",
+    "chatgpt",
+    "copilot",
+    "cursor"
+  ]
+}
