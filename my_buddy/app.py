@@ -434,8 +434,16 @@ class Buddy(QObject):
         if self.message:
             self.on_confirm_answer(text)
             return
-        if self.busy or self.recording:
+        if self.busy or self.transcribing:
             return
+        if self.recording:  # Enter ends listening, as it does with the ring.
+            if self.pause.heard_speech:
+                self._stop_recording()
+                return
+            self.listen_timer.stop()
+            self.recording = False
+            self.voice.stop()
+            self.bar.set_listening(False)
         if self.mode == "name":
             self.settings.name = text
             self.settings.save()
@@ -773,14 +781,14 @@ class Buddy(QObject):
 
     def _follow_voice(self) -> None:
         self.orb.set_level(self.voice.level)
-        if self.message:
-            if self.pause.feed(self.voice.level, time.monotonic()):
-                self.listen_timer.stop()
-                self._stop_recording()
-            return
+        if self.bar.mic.isDown():
+            return  # While the button is held, letting go ends it, not a pause.
         if self.pause.feed(self.voice.level, time.monotonic()):
             # Also after "nothing": a very quiet voice may still give words.
-            self._finish_listening()
+            if self.orb.isVisible():
+                self._finish_listening()
+            else:
+                self._stop_recording()
 
     def send_now(self) -> None:
         if not self.recording:
@@ -827,6 +835,8 @@ class Buddy(QObject):
         log.info("Listening")
         self.recording = True
         self.pressed_at = time.monotonic()
+        self.pause = PauseDetector(self.settings.silence_seconds)
+        self.listen_timer.start()
         self.bar.set_listening(True, "Listening... release to stop")
 
     def mic_released(self) -> None:
@@ -834,11 +844,12 @@ class Buddy(QObject):
         if self.recording and time.monotonic() - self.pressed_at > HOLD_SECONDS:
             self._stop_recording()
         elif self.recording:
-            self.bar.set_listening(True, "Listening... click to stop")
+            self.bar.set_listening(True, "Listening...")
         else:
             self.bar.mic.setChecked(False)
 
     def _stop_recording(self) -> None:
+        self.listen_timer.stop()
         self.recording = False
         audio = self.voice.stop()
         log.info("Stopped listening after %.1fs", time.monotonic() - self.pressed_at)

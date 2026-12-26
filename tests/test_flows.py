@@ -202,6 +202,53 @@ class Flows(unittest.TestCase):
         self.assertFalse(self.buddy.recording or bar.wave.isVisible() or bar.mic.isChecked())
         self.wait(lambda: not self.buddy.transcribing)
 
+    def click_mic(self, words, level):
+        FakeAgent.kind, FakeAgent.reply, FakeAgent.delay = "ANSWER", ["ok"], 0
+        self.buddy.settings.silence_seconds = 0.2
+        self.buddy.voice = mock.Mock(level=level)
+        self.buddy.voice.transcribe.return_value = words
+        self.buddy.open()
+        self.buddy.bar.mic.pressed.emit()
+        self.buddy.bar.mic.released.emit()
+        self.assertTrue(self.buddy.recording)
+
+    def test_box_stops_listening_after_a_pause_like_the_ring(self):
+        self.click_mic("explain my screen", level=0.7)
+        self.wait(lambda: self.buddy.pause.heard_speech)
+        self.assertTrue(self.buddy.recording)
+        self.buddy.voice.level = 0.0
+        self.wait(lambda: self.buddy.agent.asked and self.idle())
+        self.assertEqual(self.buddy.agent.asked[-1]["text"], "explain my screen")
+
+    def test_box_stops_listening_when_nobody_speaks(self):
+        self.click_mic("", level=0.0)
+        self.buddy.bar.input.setText("half a question")
+        self.buddy.pause._give_up = 0.2
+        self.wait(lambda: not self.buddy.recording and not self.buddy.transcribing)
+        self.assertFalse(self.buddy.bar.wave.isVisible())
+        self.assertTrue(self.buddy.bar.isVisible())
+        self.assertEqual(self.buddy.bar.input.text(), "half a question")
+        self.assertEqual(self.buddy.agent.asked, [])  # Typed text is not sent for you.
+
+    def test_a_pause_does_not_end_it_while_the_mic_is_held(self):
+        self.click_mic("", level=0.7)
+        self.wait(lambda: self.buddy.pause.heard_speech)
+        self.buddy.bar.mic.setDown(True)
+        self.buddy.voice.level = 0.0
+        self.settle()
+        self.settle()
+        self.assertTrue(self.buddy.recording)
+        self.buddy.bar.mic.setDown(False)
+        self.wait(lambda: not self.buddy.recording)
+
+    def test_enter_sends_typed_text_while_listening(self):
+        self.click_mic("", level=0.0)
+        self.buddy.bar.input.setText("explain this")
+        self.buddy.bar.input.returnPressed.emit()
+        self.assertFalse(self.buddy.recording)
+        self.wait(lambda: self.buddy.agent.asked and self.idle())
+        self.assertEqual(self.buddy.agent.asked[-1]["text"], "explain this")
+
     def test_mic_works_again_after_writing(self):
         self.ask("reply yes", "WRITE", ["yes"])
         self.wait(lambda: self.typed == "yes" and self.idle())
