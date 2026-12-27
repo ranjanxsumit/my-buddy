@@ -106,6 +106,16 @@ def _process(hwnd: int) -> tuple[str, bool]:
         kernel32.CloseHandle(handle)
 
 
+def process_runs(pid: int) -> bool:
+    handle = kernel32.OpenProcess(0x1000, False, pid)  # QUERY_LIMITED_INFORMATION
+    if not handle:
+        return ctypes.get_last_error() == 5  # Access denied: it exists.
+    code = wintypes.DWORD()
+    kernel32.GetExitCodeProcess(wintypes.HANDLE(handle), ctypes.byref(code))
+    kernel32.CloseHandle(handle)
+    return code.value == 259  # STILL_ACTIVE
+
+
 def _running_as_admin() -> bool:
     return bool(ctypes.windll.shell32.IsUserAnAdmin())
 

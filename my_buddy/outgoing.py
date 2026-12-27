@@ -26,22 +26,50 @@ class SendError(Exception):
 
 @dataclass
 class Outgoing:
-    app: str  # "Teams" or "Outlook"
+    app: str  # "Teams", "Outlook" or "GitHub"
     person: str  # The full entry, so that the user can tell people apart.
     text: str
     send: Callable[[], None]  # Raises SendError unless it surely went out.
     subject: str = ""
     note: str = ""
     if_not_sent: str = "Not sent"
+    question: str = ""  # These four replace the usual wording.
+    verb: str = "Send"
+    doing: str = ""
+    done: str = ""
+    command: tuple[str, str] | None = None  # A command and its folder, to run after a yes.
 
     def summary(self) -> str:
         """Exactly what will be sent, for the user to check."""
-        lines = [f"Send with {self.app} to {self.person}?"]
+        lines = [self.question or f"Send with {self.app} to {self.person}?"]
         if self.note:
             lines.append(self.note)
         if self.subject:
             lines.append(f"\nSubject: {self.subject}")
         return "\n".join(lines) + f"\n\n{self.text}"
+
+
+def together(first: Outgoing, second: Outgoing) -> Outgoing | None:
+    """The user's task list and an Excel plan can be confirmed with one yes."""
+    if {first.app, second.app} != {"Tasks", "Excel"}:
+        return None
+    # Excel first: it can fail, and then the task list must not say something else.
+    excel, tasks = (first, second) if first.app == "Excel" else (second, first)
+
+    def send() -> None:
+        excel.send()
+        try:
+            tasks.send()
+        except SendError as error:
+            raise SendError(f"Saved in {excel.person}, but not in your task list: {error}") from error
+
+    return Outgoing(
+        "Excel", excel.person, f"{excel.text}\n\nIn your own task list:\n{tasks.text}", send,
+        question=f"Save this in {excel.person} and in your task list?",
+        note="\n".join(n for n in (excel.note, tasks.note) if n), verb="Save",
+        if_not_sent="Nothing was changed", doing=excel.doing,
+        done=f"Saved in {excel.person} and in your tasks",
+    )
 
 
 def _words(text: str) -> set[str]:
@@ -77,6 +105,15 @@ def namesakes(labels: list[str], chosen: str) -> str:
     name = person_name(chosen)
     others = [label for label in labels if label != chosen and person_name(label) == name]
     return f"Same name, not chosen: {'; '.join(others)}" if others else ""
+
+
+def fit(text: str, limit: int = 36_000) -> str:
+    """The start of a text that surely reaches the model.
+
+    The SDK does not pass on longer results. It saves them to a file instead, which
+    the model cannot open. Measured in bytes: 40,000 arrives and 60,000 does not.
+    """
+    return text.encode("utf-8")[:limit].decode("utf-8", "ignore")
 
 
 def tidy(text: str) -> str:

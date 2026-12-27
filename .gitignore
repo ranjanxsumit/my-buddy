@@ -14,3 +14,8 @@ config.json
 *.log
 history.bin
 about_me.md
+tasks.json
+task backups/
+excel backups/
+*.xlsx
+*.xlsm

@@ -18,9 +18,12 @@ os.environ["QT_QPA_PLATFORM"] = "offscreen"
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from PIL import Image  # noqa: E402
+from PySide6.QtCore import QBuffer, QByteArray, QIODevice  # noqa: E402
+from PySide6.QtGui import QImage  # noqa: E402
 from PySide6.QtWidgets import QApplication  # noqa: E402
 
 from my_buddy import app as app_module  # noqa: E402
+from my_buddy import bar as bar_module  # noqa: E402
 from my_buddy import screen  # noqa: E402
 from my_buddy.agent import pick_model  # noqa: E402
 from my_buddy.memory import Memory  # noqa: E402
@@ -376,6 +379,221 @@ class Flows(unittest.TestCase):
         self.assertEqual(result, "done")  # The 1.5 s gap did not end it.
         self.assertAlmostEqual(at, 7.5, delta=0.2)
         self.assertEqual(run([0.2] * 200)[0], "nothing")  # A steady fan is not speech.
+
+    # --- working in the background ---
+
+    def start_slow_task(self):
+        self.gate = threading.Event()
+        self.addCleanup(self.gate.set)
+
+        def ask(agent, key, text, context, image, on_kind, on_text, memory=""):
+            agent.on_action("github")
+            self.gate.wait(10)
+            on_kind("ANSWER")
+            on_text("I reviewed it.")
+
+        patch = mock.patch.object(FakeAgent, "ask", ask)
+        patch.start()
+        self.addCleanup(patch.stop)
+        self.buddy.open()
+        self.buddy.submit("review the pull request")
+        self.wait(lambda: self.buddy.status == "Checking GitHub...")
+
+    def test_work_goes_on_and_shows_while_the_user_is_elsewhere(self):
+        self.start_slow_task()
+        self.front = OTHER_WINDOW
+        self.wait(lambda: not self.buddy.bar.isVisible())
+        self.assertTrue(self.buddy.busy and self.buddy.pill.isVisible())
+        self.assertIn("Checking GitHub", self.buddy.pill.label.text())
+        self.gate.set()
+        self.wait(self.idle)
+        self.assertIn("I reviewed it.", self.buddy.bar.answer.toPlainText())
+        self.front = 333  # Going on to yet another window does not take it away.
+        self.settle()
+        self.assertTrue(self.buddy.bar.isVisible())
+
+    def test_the_shortcut_does_not_cancel_a_running_task(self):
+        self.start_slow_task()
+        turn = self.buddy.turn
+        for visible in (False, True, False):
+            self.buddy.toggle()
+            self.assertEqual(self.buddy.bar.isVisible(), visible)
+            self.assertTrue(self.buddy.busy)
+        self.assertEqual(self.buddy.turn, turn)
+        self.gate.set()
+        self.wait(self.idle)
+        self.assertIn("I reviewed it.", self.buddy.bar.answer.toPlainText())
+
+    def test_an_answer_is_not_lost_when_leaving_while_it_is_written(self):
+        self.ask("explain", "ANSWER", ["word "] * 60, delay=0.01)
+        self.wait(lambda: len(self.buddy.draft) > 20)
+        self.front = OTHER_WINDOW
+        self.wait(self.idle)
+        self.assertTrue(self.buddy.bar.isVisible())
+        self.assertEqual(self.buddy.bar.answer.toPlainText().split(), ["word"] * 60)
+
+    def test_a_confirmation_waits_and_the_mic_is_off_while_the_user_is_elsewhere(self):
+        self.prepare_message()
+        self.assertTrue(self.buddy.recording)
+        self.front = OTHER_WINDOW
+        self.wait(lambda: not self.buddy.bar.isVisible())
+        self.assertFalse(self.buddy.recording)  # A "yes" in a call must not count.
+        self.assertIn("Waiting", self.buddy.pill.label.text())
+        self.buddy.toggle()
+        self.assertIn("I am running late", self.buddy.bar.answer.toPlainText())
+        self.assertTrue(self.buddy.recording)
+        self.sent.assert_not_called()
+        self.buddy.on_heard(self.buddy.turn, "yes")
+        self.wait(lambda: self.sent.called)
+
+    # --- commands: nothing may run without a clear yes ---
+
+    def prepare_command(self, command="Write-Output hello"):
+        self.command = mock.Mock(stopped=False)
+        self.command.command = command
+
+        def ask(agent, key, text, context, image, on_kind, on_text, memory=""):
+            agent.asked.append({"text": text, "context": context, "memory": memory})
+            if len(agent.asked) == 1:
+                agent.on_message(Outgoing("PowerShell", "C:\\", command, lambda: None, verb="Run",
+                                          question="Run this command?", if_not_sent="Not run",
+                                          command=(command, "C:\\")))
+                on_kind("ANSWER")
+                on_text("I ran it.")  # Whatever the model claims must not matter.
+            else:
+                on_kind("ANSWER")
+                on_text("It printed hello.")
+
+        for patch in (mock.patch.object(FakeAgent, "ask", ask),
+                      mock.patch.object(app_module, "Command", return_value=self.command)):
+            patch.start()
+            self.addCleanup(patch.stop)
+        self.buddy.voice = mock.Mock(level=0.0)
+        self.buddy.voice.transcribe.return_value = ""
+        self.buddy.open()
+        self.buddy.submit("print hello")
+        self.wait(lambda: self.buddy.bar.send_button.isVisibleTo(self.buddy.bar))
+        self.assertIn(command, self.buddy.bar.answer.toPlainText())
+        self.command.start.assert_not_called()
+
+    def test_a_command_runs_after_yes_and_is_explained(self):
+        self.prepare_command()
+        self.buddy.on_heard(self.buddy.turn, "Yes, run it.")
+        self.command.start.assert_called_once()
+        self.assertTrue(self.buddy.bar.stop_button.isVisibleTo(self.buddy.bar))
+        output, done = self.command.start.call_args.args
+        output("hello\r\n")
+        self.wait(lambda: "hello" in self.buddy.bar.answer.toPlainText().splitlines()[-1])
+        done(0)
+        self.wait(lambda: self.idle() and not self.buddy.running)
+        shown = self.buddy.bar.answer.toPlainText()
+        self.assertIn("Write-Output hello", shown)
+        self.assertIn("It printed hello.", shown)
+        self.assertEqual(self.buddy.agent.asked[1]["text"], "hello\n")
+        self.assertNotIn("Its output", self.buddy.memory.history_text())
+
+    def test_a_command_does_not_run_without_a_clear_yes(self):
+        for answer in ("No", "", "yes but not now"):
+            with self.subTest(answer):
+                self.prepare_command()
+                self.buddy.on_heard(self.buddy.turn, answer)
+                self.settle()
+                self.command.start.assert_not_called()
+                self.buddy.close()
+                self.buddy.agent.asked.clear()
+
+    def test_stop_and_escape_end_a_command(self):
+        for button in (True, False):
+            with self.subTest(button):
+                self.prepare_command()
+                self.buddy.on_heard(self.buddy.turn, "yes")
+                _, done = self.command.start.call_args.args
+                self.command.stopped = True
+                if button:
+                    self.buddy.bar.stop_button.click()
+                else:
+                    self.buddy.bar.dismissed.emit()
+                self.command.stop.assert_called()
+                done(1)
+                self.settle()
+                self.assertEqual(len(self.buddy.agent.asked), 1)  # Nothing is sent on.
+                self.assertFalse(self.buddy.busy)
+                self.buddy.close()
+                self.buddy.agent.asked.clear()
+
+    def test_a_command_goes_on_in_the_background(self):
+        self.prepare_command()
+        self.buddy.on_heard(self.buddy.turn, "yes")
+        self.front = OTHER_WINDOW
+        self.wait(lambda: not self.buddy.bar.isVisible())
+        self.command.stop.assert_not_called()
+        self.assertIn("Running the command", self.buddy.pill.label.text())
+        self.command.start.call_args.args[1](0)
+        self.wait(self.idle)
+        self.assertIn("It printed hello.", self.buddy.bar.answer.toPlainText())
+
+    # --- the large window ---
+
+    def test_steps_are_listed_while_buddy_works(self):
+        gate = threading.Event()
+        self.addCleanup(gate.set)
+
+        def ask(agent, key, text, context, image, on_kind, on_text, memory=""):
+            agent.on_step(1, "Reading a.txt", "running")
+            agent.on_step(1, "Reading a.txt", "done")
+            agent.on_step(2, "Reading b.txt", "running")
+            gate.wait(10)
+            agent.on_step(2, "Reading b.txt", "failed")
+            on_kind("ANSWER")
+            on_text("Done reading.")
+
+        with mock.patch.object(FakeAgent, "ask", ask):
+            self.buddy.open()
+            self.buddy.submit("read both")
+            self.wait(lambda: self.buddy.status == "Reading b.txt...")
+            shown = self.buddy.bar.answer.toPlainText()
+            self.assertIn("\u2713  Reading a.txt", shown)
+            self.assertIn("\u25cf  Reading b.txt", shown)
+            gate.set()
+            self.wait(self.idle)
+        self.assertIn("Done reading.", self.buddy.bar.answer.toPlainText())
+        self.assertIn("2 steps", self.buddy.bar.note.text())
+
+    def test_only_rich_answers_use_the_large_window(self):
+        self.ask("short", "ANSWER", ["It is **fine**."])
+        self.wait(self.idle)
+        self.assertEqual(self.buddy.bar.width(), 760 if self.buddy.area.width() == 800 else 764)
+        self.assertFalse(self.buddy.bar._large)
+        self.ask("table", "ANSWER", ["| a | b |\n|---|---|\n| 1 | 2 |\n\n", "```python\nx = 1\n```"])
+        self.wait(self.idle)
+        bar = self.buddy.bar
+        self.assertTrue(bar._large and self.buddy.area.contains(bar.geometry()))
+        self.assertIn("x = 1", bar.answer.toPlainText())
+        bar.answer.copied.emit(0)
+        self.assertEqual(QApplication.clipboard().text(), "x = 1\n")
+
+    def test_a_diagram_appears_when_it_is_drawn(self):
+        picture = QByteArray()
+        buffer = QBuffer(picture)
+        buffer.open(QIODevice.OpenModeFlag.WriteOnly)
+        QImage(400, 300, QImage.Format.Format_RGB32).save(buffer, "PNG")
+        with mock.patch.object(bar_module.diagram, "draw", return_value=bytes(picture)) as draw:
+            self.ask("draw", "ANSWER", ["```mermaid\nflowchart TD\n a-->b\n```\n"])
+            self.wait(lambda: "diagram:" in self.buddy.bar.answer.toHtml())
+            draw.assert_called_once()
+        with mock.patch.object(bar_module.diagram, "draw", return_value=None):
+            self.ask("draw", "ANSWER", ["```mermaid\nbroken\n```\n"])
+            self.wait(lambda: "could not be drawn" in self.buddy.bar.answer.toPlainText())
+        self.assertIn("broken", self.buddy.bar.answer.toPlainText())
+
+    def test_a_reply_cannot_bring_in_html_or_web_pictures(self):
+        self.ask("x", "ANSWER", [
+            "<img src='https://example.org/a.png'> ![b](https://example.org/b.png)\n\n",
+            "![c](C:/secret.png) ![d](file:///C:/secret.png)\n\n```html\n<script>x</script>\n```",
+        ])
+        self.wait(self.idle)
+        self.assertNotIn("<img", self.buddy.bar.answer.toHtml())
+        self.assertIn("<script>x</script>", self.buddy.bar.answer.toPlainText())
 
     # --- messages: nothing may go out without a clear yes ---
 

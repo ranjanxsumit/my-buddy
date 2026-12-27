@@ -3,21 +3,24 @@
 from __future__ import annotations
 
 import math
+import threading
+import time
 from collections import deque
 from typing import Callable
 
 from PySide6.QtCore import QPointF, QRect, QRectF, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import (
-    QColor, QGuiApplication, QIcon, QLinearGradient, QPainter, QPainterPath, QPalette, QPen,
+    QColor, QDesktopServices, QGuiApplication, QIcon, QLinearGradient, QPainter, QPainterPath, QPalette, QPen,
     QPixmap,
 )
 from PySide6.QtWidgets import (
     QHBoxLayout, QLabel, QLineEdit, QPushButton, QTextBrowser, QToolButton, QVBoxLayout, QWidget,
 )
 
-from my_buddy import buddy
+from my_buddy import buddy, diagram, render
 
 WIDTH, COLLAPSED, RADIUS, MAX_BODY = 764, 70, 20, 420
+LARGE_WIDTH = 1040
 
 _STYLE = """
 * { font-family: 'Segoe UI Variable Text', 'Segoe UI'; color: #ECE8E4; }
@@ -134,16 +137,29 @@ class _Panel(QWidget):
 
 
 class _Answer(QTextBrowser):
-    """Shows model text. Links and images are off, so a reply cannot load anything."""
+    """Shows a reply. Only pictures that render.py knows are loaded, never web content."""
+
+    copied = Signal(int)
 
     def __init__(self) -> None:
         super().__init__()
         self.setOpenLinks(False)
+        self.document().setDefaultStyleSheet(render.STYLE)
+        self.anchorClicked.connect(self._clicked)
+        self.highlighted.connect(  # Show where a link leads before it is clicked.
+            lambda url: self.setToolTip(url.toString() if url.scheme() == "https" else "")
+        )
         self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.viewport().setAutoFillBackground(False)
 
     def loadResource(self, kind, url):
-        return None
+        return render.image(url.toString(), self.width() - 24, self.devicePixelRatioF())
+
+    def _clicked(self, url) -> None:
+        if url.scheme() == "copy":
+            self.copied.emit(int(url.path()))
+        elif url.scheme() == "https":
+            QDesktopServices.openUrl(url)
 
 
 class Bar(_Panel):
@@ -154,6 +170,8 @@ class Bar(_Panel):
     sign_in_clicked = Signal()
     paste_key_clicked = Signal()
     send_clicked = Signal()
+    stop_clicked = Signal()
+    _drawn = Signal(str, object)
 
     def __init__(self) -> None:
         super().__init__()
@@ -163,6 +181,13 @@ class Bar(_Panel):
         self._plain = False
         self._has_footer = False
         self._area = QRect()
+        self._large = False
+        self._codes: list[str] = []
+        self._drawing: set[str] = set()
+        self._drawn.connect(self._diagram_ready)
+        self._rendered_at = 0.0
+        self._render_later = QTimer(self, singleShot=True, interval=100)
+        self._render_later.timeout.connect(self._render)
 
         self.face = buddy.BuddyFace(38)
         self.input = QLineEdit()
@@ -197,6 +222,7 @@ class Bar(_Panel):
         top.addWidget(self.mic)
 
         self.answer = _Answer()
+        self.answer.copied.connect(self._copy_code)
         self.note = QLabel()
         self.note.setWordWrap(True)
         self.copy_button = QPushButton("Copy")
@@ -211,11 +237,13 @@ class Bar(_Panel):
         self.send_button.clicked.connect(self.send_clicked)
         self.cancel_button = QPushButton("Don't send")
         self.cancel_button.clicked.connect(self.dismissed)
+        self.stop_button = QPushButton("Stop")
+        self.stop_button.clicked.connect(self.stop_clicked)
         footer = QHBoxLayout()
         footer.setSpacing(8)
         footer.addWidget(self.note, 1)
         for button in (self.paste_button, self.sign_in_button, self.copy_button,
-                       self.cancel_button, self.send_button):
+                       self.cancel_button, self.send_button, self.stop_button):
             button.setAutoDefault(False)
             footer.addWidget(button)
 
@@ -247,6 +275,8 @@ class Bar(_Panel):
 
     def reset(self) -> None:
         self._text = ""
+        self._large = False
+        self._render_later.stop()
         self.answer.clear()
         self.body.hide()
         self._show_wave(False)
@@ -260,14 +290,15 @@ class Bar(_Panel):
         self._place()
 
     def _place(self) -> None:
-        width = min(WIDTH, self._area.width() - 40)
+        width = min(LARGE_WIDTH if self._large else WIDTH, self._area.width() - 40)
+        most = int(self._area.height() * 0.72) if self._large else MAX_BODY
         height = COLLAPSED
         if self.body.isVisibleTo(self):
             document = self.answer.document()
             document.setTextWidth(width - 60)
             text = 0
             if self._text:
-                text = min(MAX_BODY, int(document.size().height()) + 8)
+                text = min(most, int(document.size().height()) + 8)
             self.answer.setVisible(bool(self._text))
             height += text + (58 if self._has_footer else 28)
         # Without this, Qt still applies the minimum height of the parts just hidden.
@@ -275,7 +306,7 @@ class Bar(_Panel):
         self.layout().activate()
         self.resize(width, height)
         x = self._area.x() + (self._area.width() - width) // 2
-        y = self._area.y() + int(self._area.height() * 0.16)
+        y = self._area.y() + int(self._area.height() * (0.06 if self._large else 0.16))
         self.move(x, y)
 
     # --- states ---
@@ -302,23 +333,80 @@ class Bar(_Panel):
         self.answer.setPlainText(text)
         self._footer("")
 
+    def show_steps(self, question: str, steps: list[tuple[str, str]]) -> None:
+        """Show the question and what Buddy has done so far."""
+        marks = {"done": "\u2713", "failed": "\u2717", "running": "\u25cf"}
+        lines = [f"  {marks[state]}  {text}" for text, state in steps[-14:]]
+        self._text, self._plain = "\n".join([question, "", *lines]), True
+        self.answer.setPlainText(self._text)
+        self._footer("")
+        self.answer.verticalScrollBar().setValue(self.answer.verticalScrollBar().maximum())
+
+    def show_output(self, title: str, text: str) -> None:
+        """Show a running command with its latest output."""
+        self._large, self._text = True, text or " "
+        self.input.setReadOnly(True)
+        self.mic.setEnabled(False)
+        self.answer.setHtml(render.output_html(title, text))
+        self._footer("", stop=True)
+        self.answer.verticalScrollBar().setValue(self.answer.verticalScrollBar().maximum())
+
     def start_answer(self, note: str = "", plain: bool = False) -> None:
-        self._text, self._plain = "", plain
+        self._text, self._plain, self._large = "", plain, False
         self.answer.clear()
         self._footer(note, copy=True)
 
     def add_text(self, text: str) -> None:
         self._text += text
+        if time.monotonic() - self._rendered_at > 0.1:
+            self._render()
+        elif not self._render_later.isActive():  # A long reply comes in many small pieces.
+            self._render_later.start()
+
+    def _render(self) -> None:
+        self._render_later.stop()
         scroll = self.answer.verticalScrollBar()
         position = scroll.value()
+        missing: list[str] = []
         if self._plain:
             self.answer.setPlainText(self._text)
         else:
-            self.answer.setMarkdown(self._text)
+            self._large = self._large or render.is_rich(self._text)
+            page = render.Page(self._text)
+            self._codes, missing = page.codes, page.missing
+            self._place()  # Pictures are fitted to the new width.
+            self.answer.setHtml(page.html)
         self._place()
         scroll.setValue(position)
+        self._missing = missing
+        self._rendered_at = time.monotonic()
 
-    def finish_answer(self) -> None:
+    def draw_diagrams(self) -> None:
+        """Draw what the finished reply needs, in the background."""
+        self._render()
+        for code in self._missing:
+            if code not in self._drawing:
+                self._drawing.add(code)
+                threading.Thread(
+                    target=lambda c=code: self._drawn.emit(c, diagram.draw(c)), daemon=True
+                ).start()
+
+    def _diagram_ready(self, code: str, png: object) -> None:
+        self._drawing.discard(code)
+        render.keep_diagram(code, png)
+        if not self._plain and code.strip() in self._text:
+            self._render()
+
+    def _copy_code(self, number: int) -> None:
+        if number < len(self._codes):
+            QGuiApplication.clipboard().setText(self._codes[number])
+            self.note.setText("Code copied")
+            self.note.show()
+
+    def finish_answer(self, note: str = "") -> None:
+        if note:
+            self.note.setText(note)
+        self.draw_diagrams()
         self._ready("Ask a follow-up...")
         self.face.set_mood(buddy.DONE)
 
@@ -337,17 +425,20 @@ class Bar(_Panel):
         if self.isActiveWindow():
             self.input.setFocus()
 
-    def show_confirm(self, text: str) -> None:
+    def show_confirm(self, text: str, verb: str = "Send") -> None:
         """Show a message exactly as it will be sent, and ask."""
         self._text, self._plain = text, True
         self.answer.setPlainText(text)
         self._footer("", confirm=True)
-        self._ready('Say "yes" to send, or "no"')
+        self.send_button.setText(verb)
+        self.cancel_button.setText("Don't send" if verb == "Send" else "Cancel")
+        self._ready(f'Say "yes" to {verb.lower()}, or "no"')
         self.face.set_mood(buddy.LISTENING)
 
     def _footer(self, note: str, copy: bool = False, sign_in: bool = False,
-                confirm: bool = False) -> None:
-        self._has_footer = bool(note or copy or sign_in or confirm)
+                confirm: bool = False, stop: bool = False) -> None:
+        self._has_footer = bool(note or copy or sign_in or confirm or stop)
+        self.stop_button.setVisible(stop)
         self.send_button.setVisible(confirm)
         self.cancel_button.setVisible(confirm)
         self.note.setText(note)

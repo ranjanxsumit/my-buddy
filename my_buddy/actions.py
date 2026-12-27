@@ -8,6 +8,7 @@ are only prepared here: app.py asks the user before anything is sent.
 from __future__ import annotations
 
 import difflib
+import itertools
 import json
 import os
 import re
@@ -25,11 +26,10 @@ from xml.etree import ElementTree
 
 from cursor_sdk.types import CustomTool
 
-from my_buddy import music, outlook, screen, teams
+from my_buddy import commands, excel, github, music, outlook, render, screen, tasks, teams
 from my_buddy.log import log
-from my_buddy.outgoing import Outgoing, SendError, best_match, namesakes
+from my_buddy.outgoing import Outgoing, SendError, best_match, fit, namesakes
 
-MAX_TEXT = 60_000
 MAX_BYTES = 20_000_000
 SEARCH_SECONDS = 10
 
@@ -164,9 +164,16 @@ def _pdf_text(path: Path) -> str:
     text = ""
     for number, page in enumerate(PdfReader(path).pages, 1):
         text += f"\n[Page {number}]\n{page.extract_text() or ''}"
-        if len(text) > MAX_TEXT * 5:
+        if len(text) > 300_000:
             break
     return text
+
+
+def _excel_text(path: Path, containing: str = "") -> str:
+    try:
+        return excel.text(path, containing)
+    except excel.ExcelError as error:
+        raise ActionError(str(error)) from error
 
 
 def _text(path: Path) -> str:
@@ -179,11 +186,14 @@ def _text(path: Path) -> str:
         return _word_text(path)
     if suffix == ".pdf":
         return _pdf_text(path)
+    if suffix in (".xlsx", ".xlsm"):
+        return _excel_text(path)
     data = path.read_bytes()
     if data.startswith((b"\xff\xfe", b"\xfe\xff")):
         return data.decode("utf-16", "replace")
     if b"\0" in data[:8000]:
-        raise ActionError(f"I can't read {suffix or 'this kind of'} files, only text, PDF and Word.")
+        raise ActionError(f"I can't read {suffix or 'this kind of'} files, only text, PDF, Word and "
+                          "Excel (.xlsx).")
     return data.decode("utf-8-sig", "replace")
 
 
@@ -240,8 +250,11 @@ def read_file(args: Mapping[str, Any]) -> str:
     path = _path(args["path"])
     if path.is_dir():
         raise ActionError("That is a folder. Use list_folder.")
+    containing = str(args.get("containing") or "").strip()
     text, start = _text(path), max(0, int(args.get("start") or 0))
-    part = text[start:start + MAX_TEXT]
+    if containing and path.suffix.lower() in (".xlsx", ".xlsm"):
+        text = _excel_text(path, containing)
+    part = fit(text[start:])
     if start + len(part) < len(text):
         part += (f"\n[Cut here. The file has {len(text):,} characters. "
                  f"Continue with start={start + len(part)}.]")
@@ -257,7 +270,7 @@ def search_text(args: Mapping[str, Any]) -> str:
             if not entry.is_file(follow_symlinks=False) or entry.stat().st_size > 2_000_000:
                 continue
             path = Path(entry.path)
-            if is_private(path) or path.suffix.lower() in (".pdf", ".docx"):
+            if is_private(path) or path.suffix.lower() in (".pdf", ".docx", ".xlsx", ".xlsm"):
                 continue
             lines = _text(path).splitlines()
         except (OSError, ActionError):
@@ -269,6 +282,16 @@ def search_text(args: Mapping[str, Any]) -> str:
                     return "\n".join(hits) + "\n(Stopped at 60 matches.)"
     note = "" if time.monotonic() < deadline else "\n(Ran out of time before the end.)"
     return ("\n".join(hits) or "No matches.") + note
+
+
+def show_picture(args: Mapping[str, Any]) -> str:
+    path = _path(args["path"])
+    if path.suffix.lower() not in (".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp"):
+        raise ActionError("Only pictures can be shown this way.")
+    if is_private(path) or path.stat().st_size > MAX_BYTES:
+        raise ActionError("I don't show this picture.")
+    name = render.add_picture(str(path))
+    return f"To show it, put this on its own line: ![{path.stem}]({name}) You cannot see it."
 
 
 # --- Opening ----------------------------------------------------------------
@@ -451,10 +474,14 @@ ACTIONS: dict[str, tuple] = {
     "list_folder": (list_folder, "Looking in the folder...", "List what is in a folder.",
                     _schema(["path"], path="Full path")),
     "read_file": (
-        read_file, "Reading...", "Read a text, code, PDF or Word file.",
+        read_file, "Reading...", "Read a text, code, PDF, Word or Excel file.",
         _schema(["path"], path="Full path",
+                containing="For Excel: only rows with all these words, such as a person's name",
                 start={"type": "integer", "description": "Character to continue from"}),
     ),
+    "show_picture": (show_picture, "Getting the picture...",
+                     "Show a picture file from this PC inside your reply.",
+                     _schema(["path"], path="Full path")),
     "search_text": (search_text, "Searching the files...",
                     "Search for exact text inside the files of a folder.",
                     _schema(["folder", "text"], folder="Full path", text="Text to look for")),
@@ -474,6 +501,27 @@ ACTIONS: dict[str, tuple] = {
     "play_music": (play_music, "Opening Spotify...",
                    "Play a song in Spotify. Correct obvious speech errors in the title.",
                    _schema(["song"], song="Song title only", artist="Artist, if known")),
+    "github": (
+        github.github, "Checking GitHub...",
+        "Read GitHub: who works on a repo, its pull requests, its commits, one pull request in "
+        "detail, or its code changes (diff). Cannot change anything.",
+        _schema(["repo", "what"], repo="Repo name as the user said it",
+                what={"type": "string",
+                      "enum": ["people", "pull_requests", "commits", "pull_request", "diff"]},
+                person="Name as the user said it, or 'me'. Leave out for everyone.",
+                state={"type": "string", "enum": ["open", "closed", "merged", "all"],
+                       "description": "For pull_requests. Use all for someone's latest one."},
+                number={"type": "integer", "description": "For pull_request and diff"},
+                part={"type": "integer", "description": "For diff: which part, from 1"},
+                limit={"type": "integer", "description": "How many, at most 50"}),
+    ),
+    "my_tasks": (
+        tasks.look, "Looking at your tasks...",
+        "List the user's own saved tasks, with quarter, priority, status and updates.",
+        _schema([], quarter={"type": "string", "enum": list(tasks.QUARTERS)},
+                year={"type": "integer"},
+                status={"type": "string", "enum": list(tasks.STATUSES)}),
+    ),
     "media_control": (media_control, "Media key...",
                       "Press a media key: play or pause, skip, or change the volume.",
                       _schema(["action"], action={"type": "string", "enum": list(_MEDIA_KEYS)})),
@@ -496,30 +544,116 @@ MESSAGES: dict[str, tuple] = {
                 body="Full plain text with greeting and sign-off. Invent no facts."),
     ),
 }
+MESSAGES["github_approve"] = (
+    github.prepare_approval, "Preparing the approval...",
+    "Prepare the approval of a pull request in the user's name, without a comment. The user "
+    "confirms before it happens.",
+    _schema(["repo", "number"], repo="Repo name", number={"type": "integer"},
+            concerns="Problems the user should know before deciding. Shown only to them."),
+)
+MESSAGES["change_tasks"] = (
+    tasks.prepare, "Preparing the change...",
+    "Prepare adding or changing the user's own tasks. The user confirms before it is saved.",
+    _schema(["changes"],
+            remarks="Short note shown with the question: words you mapped, rows you left out, "
+                    "anything you assumed. Leave out if there is nothing to say.",
+            changes={
+        "type": "array",
+        "items": _schema(
+            [], id={"type": "integer", "description": "From my_tasks. Leave out for a new task."},
+            title="Short title in the user's words",
+            quarter={"type": "string", "enum": list(tasks.QUARTERS)}, year={"type": "integer"},
+            priority={"type": "string", "enum": list(tasks.PRIORITIES)},
+            status={"type": "string", "enum": list(tasks.STATUSES)},
+            update="A progress note, if the user gave one"),
+    }),
+)
+MESSAGES["change_excel"] = (
+    excel.prepare, "Preparing the Excel change...",
+    "Prepare changing cells or adding rows in an Excel file. The user confirms before it is saved.",
+    _schema(["path", "changes"], path="Full path of the file",
+            remarks="Short note shown with the question, if there is something to say",
+            changes={
+        "type": "array",
+        "items": _schema(
+            ["sheet", "values"], sheet="Sheet name",
+            row={"type": "integer", "description": "Row number from read_file. Leave out to add a row."},
+            values={"type": "object", "additionalProperties": {"type": "string"},
+                    "description": "New text by column heading, only for what changes"}),
+    }),
+)
+MESSAGES["run_command"] = (
+    commands.prepare, "Preparing a command...",
+    "Prepare one PowerShell command. The user sees it and must approve it before it runs.",
+    _schema(["command", "why"], command="Exactly what to run",
+            folder="Full path to run it in. Leave out for the user's Projects folder.",
+            why="One short plain sentence for the user"),
+)
+
+
+def _hand_over(function: Callable, my_name: str, prepare: Callable, args: Mapping[str, Any]) -> str:
+    return function(args, my_name, prepare)
+
+
 LABELS = {name: item[1] for name, item in (ACTIONS | MESSAGES).items()}
 # After these, a short confirmation is enough.
 VISIBLE = {"open_app", "open_path", "open_in_cursor", "play_music", "media_control"}
 
 
+def describe(name: str, args: Mapping[str, Any]) -> str:
+    """One step in plain words, for the list the user sees."""
+    def of(key: str) -> str:
+        return str(args.get(key) or "")
+
+    if name == "github":
+        person = f", {of('person')}" if args.get("person") else ""
+        return {
+            "people": f"Who works on {of('repo')}",
+            "pull_requests": f"Pull requests in {of('repo')}{person}",
+            "commits": f"Commits in {of('repo')}{person}",
+            "pull_request": f"Details of #{of('number')} in {of('repo')}",
+            "diff": f"Reading the code of #{of('number')}, part {of('part') or 1}",
+        }.get(of("what"), "GitHub")
+    file = Path(of("path") or of("folder")).name
+    text = {
+        "find": f'Looking for "{of("name")}"', "list_folder": f"Looking in {file}",
+        "read_file": f"Reading {file}", "search_text": f'Searching {file} for "{of("text")}"',
+        "show_picture": f"Getting {file}", "open_app": f"Opening {of('name')}",
+        "open_path": f"Opening {file}", "open_in_cursor": f"Opening {file} in Cursor",
+        "play_music": f"Playing {of('song')}", "teams_message": f"Looking for {of('person')} in Teams",
+        "email": f"Writing an email to {of('person')}", "my_tasks": "Looking at your tasks",
+    }.get(name, LABELS[name].rstrip("."))
+    return text if len(text) <= 90 else text[:88] + "..."
+
+
 def as_tools(
     started: Callable[[str], None], stopped: Callable[[], bool],
     prepare: Callable[[Outgoing], None] = lambda message: None, my_name: str = "",
+    step: Callable[[int, str, str], None] = lambda number, text, state: None,
+    terminal: bool = False,
 ) -> list[CustomTool]:
+    numbers = itertools.count(1)
+
     def wrap(name: str, function: Callable) -> Callable:
         def run(args: Mapping[str, Any], context: Any = None) -> str:
             if stopped():
                 return "The user cancelled this."
             started(name)
+            number, text, state = next(numbers), describe(name, args), "failed"
+            step(number, text, "running")
             try:
-                result = function(args)
+                result = fit(function(args), 39_000)
                 log.info("Action %s: done", name)
+                state = "done"
                 return result
-            except (ActionError, SendError) as error:
+            except (ActionError, SendError, github.GitHubError) as error:
                 log.info("Action %s: refused or not possible", name)
                 return f"Not done: {error}"
             except Exception as error:
                 log.error("Action %s failed: %s", name, type(error).__name__)
                 return f"Not done: {error}"
+            finally:
+                step(number, text, state)
         return run
 
     return [
@@ -528,6 +662,7 @@ def as_tools(
         for name, (function, _, description, schema) in ACTIONS.items()
     ] + [
         CustomTool(name=name, description=description, input_schema=schema,
-                   execute=wrap(name, partial(function, my_name=my_name, prepare=prepare)))
+                   execute=wrap(name, partial(_hand_over, function, my_name, prepare)))
         for name, (function, _, description, schema) in MESSAGES.items()
+        if terminal or name != "run_command"
     ]

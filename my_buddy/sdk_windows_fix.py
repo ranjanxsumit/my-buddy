@@ -38,6 +38,11 @@ def _read_discovery(process, timeout, lines=None):
         watchdog.cancel()
 
 
+# Where the SDK keeps its copies of screenshots and conversations. Without this they
+# would stay in the .cursor folder of the user for good.
+data_folder = ""
+
+
 class _QuietSubprocess:
     """The subprocess module, except that Popen opens no console window."""
 
@@ -47,6 +52,8 @@ class _QuietSubprocess:
     @staticmethod
     def Popen(*args, **kwargs):
         kwargs.setdefault("creationflags", subprocess.CREATE_NO_WINDOW)
+        if data_folder:
+            kwargs["env"] = {**(kwargs.get("env") or os.environ), "CURSOR_DATA_DIR": data_folder}
         return subprocess.Popen(*args, **kwargs)
 
 

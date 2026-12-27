@@ -6,6 +6,7 @@ Nothing is captured from the screen, and all names and messages are invented.
 
 import os
 import sys
+import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -25,6 +26,22 @@ OUT = ROOT / "docs" / "images"
 AREA = QRect(0, 0, 1280, 720)
 SCALE = 2
 GREETING = Settings(name="Alex").greeting_text
+ANSWER = """You have **3 tasks in Q1**. One is completed.
+
+| Task | Priority | Status |
+|---|---|---|
+| Write the user guide | P1 | In progress |
+| Plan the garden party | P2 | Not started |
+| Tidy the photo album | P3 | Completed |
+
+```mermaid
+flowchart LR
+  a["Write"] --> b["Review"]
+  b --> c["Correct"]
+  c --> b
+  b --> d["Publish"]
+```
+"""
 REPLY = "Hi Sam,\n\nMonday works for me. I will bring the draft plan.\n\nBest regards,\nAlex"
 
 
@@ -105,6 +122,16 @@ def main() -> None:
     message = Outgoing("Teams", "Sam (example)", "I'm running ten minutes late.", lambda: None)
     bar.show_confirm(message.summary())
     save("confirming.png", desktop(), bar)
+
+    bar.open(GREETING, AREA, activate=False)
+    bar.start_answer()
+    bar.add_text(ANSWER)
+    bar.finish_answer("4 steps, 0:32")
+    end = time.time() + 60
+    while bar._drawing and time.time() < end:
+        QApplication.processEvents()
+        time.sleep(0.05)
+    save("window.png", desktop(), bar)
     print("Saved", ", ".join(sorted(p.name for p in OUT.glob("*.png"))))
 
 

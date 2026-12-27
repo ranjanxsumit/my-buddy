@@ -25,6 +25,9 @@ class Settings:
     start_with_windows: bool = True
     remember: bool = True
     actions: bool = True  # Open apps and files, read files, control music.
+    terminal: bool = False  # Offer to run commands. Each one still needs a yes.
+    # Repos Buddy may read through the gh tool, as "owner/name".
+    github_repos: list[str] = field(default_factory=list)
     # In these apps plain Enter sends the message, so new lines use Shift+Enter.
     chat_apps: list[str] = field(
         default_factory=lambda: [

@@ -11,6 +11,8 @@
   "start_with_windows": true,
   "remember": true,
   "actions": true,
+  "terminal": false,
+  "github_repos": [],
   "chat_apps": [
     "teams",
     "slack",
