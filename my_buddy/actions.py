@@ -26,7 +26,7 @@ from xml.etree import ElementTree
 
 from cursor_sdk.types import CustomTool
 
-from my_buddy import commands, excel, github, music, outlook, render, screen, tasks, teams
+from my_buddy import commands, excel, github, music, notes, outlook, render, screen, tasks, teams
 from my_buddy.log import log
 from my_buddy.outgoing import Outgoing, SendError, best_match, fit, namesakes
 
@@ -522,6 +522,12 @@ ACTIONS: dict[str, tuple] = {
                 year={"type": "integer"},
                 status={"type": "string", "enum": list(tasks.STATUSES)}),
     ),
+    "recall": (
+        notes.recall, "Remembering...",
+        "Get the full saved answer behind one of your notes, or search all notes.",
+        _schema([], note={"type": "integer", "description": "Number of the note"},
+                search="Words to look for, if you have no number"),
+    ),
     "media_control": (media_control, "Media key...",
                       "Press a media key: play or pause, skip, or change the volume.",
                       _schema(["action"], action={"type": "string", "enum": list(_MEDIA_KEYS)})),
@@ -622,6 +628,7 @@ def describe(name: str, args: Mapping[str, Any]) -> str:
         "open_path": f"Opening {file}", "open_in_cursor": f"Opening {file} in Cursor",
         "play_music": f"Playing {of('song')}", "teams_message": f"Looking for {of('person')} in Teams",
         "email": f"Writing an email to {of('person')}", "my_tasks": "Looking at your tasks",
+        "recall": "Remembering what I told you",
     }.get(name, LABELS[name].rstrip("."))
     return text if len(text) <= 90 else text[:88] + "..."
 
@@ -631,6 +638,7 @@ def as_tools(
     prepare: Callable[[Outgoing], None] = lambda message: None, my_name: str = "",
     step: Callable[[int, str, str], None] = lambda number, text, state: None,
     terminal: bool = False,
+    used: Callable[[str], None] = lambda source: None,
 ) -> list[CustomTool]:
     numbers = itertools.count(1)
 
@@ -645,6 +653,10 @@ def as_tools(
                 result = fit(function(args), 39_000)
                 log.info("Action %s: done", name)
                 state = "done"
+                if name == "read_file":
+                    used(str(_path(args["path"])))
+                elif name == "github" and args.get("number"):
+                    used(f"GitHub {args.get('repo')} #{int(args['number'])}")
                 return result
             except (ActionError, SendError, github.GitHubError) as error:
                 log.info("Action %s: refused or not possible", name)

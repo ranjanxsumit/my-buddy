@@ -20,7 +20,7 @@ from my_buddy import buddy
 from my_buddy import log as log_module
 from my_buddy import screen
 from my_buddy import settings as settings_module
-from my_buddy import sign_in, tasks
+from my_buddy import notes, sign_in, tasks
 from my_buddy import windows_integration as windows
 from my_buddy.actions import LABELS, VISIBLE
 from my_buddy.agent import ANSWER, WRITE, BuddyAgent, BuddyError
@@ -94,6 +94,7 @@ class Buddy(QObject):
         self.steps: dict[int, tuple[str, str]] = {}  # What Buddy did for this question.
         self.running: Command | None = None
         self.output = ""
+        self.learned: tuple[int, str | None, list[str]] = (0, None, [])
         self.before_answer = ""  # The command and the end of its output.
         self.command_output.connect(self.on_command_output)
         self.command_done.connect(self.on_command_done)
@@ -190,6 +191,7 @@ class Buddy(QObject):
         menu.addAction(self.remember_action)
         menu.addAction("My question history", self.show_history)
         menu.addAction("What Buddy knows about me", self.show_profile)
+        menu.addAction("What Buddy has learned", self.show_notes)
         menu.addAction("Clear memory", self.clear_memory)
         menu.addSeparator()
         menu.addAction("Edit settings", self.edit_settings)
@@ -250,6 +252,15 @@ class Buddy(QObject):
         if self.mode == "ask":
             self.bar.show_message(self.memory.history_text() or "No questions saved yet.")
 
+    def show_notes(self) -> None:
+        if self.busy or self.typing is not None:
+            return
+        self.close()
+        self._open(voice=False)
+        if self.mode == "ask":
+            self.bar.start_answer()
+            self.bar.add_text(notes.store.text())
+
     def show_tasks(self) -> None:
         if self.busy or self.typing is not None:
             return
@@ -272,12 +283,14 @@ class Buddy(QObject):
 
     def clear_memory(self) -> None:
         answer = QMessageBox.question(
-            None, APP_NAME, "Delete all saved questions and what I know about you?"
+            None, APP_NAME, "Delete all saved questions, my notes and what I know about you? "
+            "Your tasks are kept."
         )
         if answer == QMessageBox.StandardButton.Yes:
             self.idle_timer.stop()
             self.agent.cancel()  # Stop a profile update that would bring it back.
             self.worker.submit(self.memory.clear)
+            self.worker.submit(notes.store.clear)
 
     def _remember(self) -> None:
         if not self.settings.remember or not self.question:
@@ -590,18 +603,38 @@ class Buddy(QObject):
         if turn != self.turn:
             return
         try:
-            self.agent.ask(
+            note = self.agent.ask(
                 key, text, context,
                 screen.to_jpeg(image) if image is not None else None,
                 lambda kind: self.replied_kind.emit(turn, kind),
                 lambda chunk: self.replied_text.emit(turn, chunk),
-                self.memory.for_prompt(text) if self.settings.remember else "",
+                self._remembered(text) if self.settings.remember else "",
             )
+            self.learned = (turn, note, list(getattr(self.agent, "sources", ())))
             self.replied_done.emit(turn)
         except BuddyError as error:
             self.failed.emit(turn, str(error), error.needs_sign_in)
         except Exception as error:  # A worker error must never vanish silently.
             self.failed.emit(turn, f"Something went wrong: {error}", False)
+
+    def _remembered(self, question: str) -> str:
+        found = notes.store.for_prompt(question)
+        parts = [self.memory.for_prompt(question)]
+        if found:
+            parts.append(f"Your notes from earlier conversations:\n{found}")
+        return "\n\n".join(p for p in parts if p)
+
+    def _learn(self, answer: str) -> None:
+        """Keep what this answer found out, for questions in the future."""
+        turn, note, sources = self.learned
+        if turn != self.turn or not self.settings.remember or note is None:
+            return
+        if not note and (len(answer) < 400 or not sources):
+            return  # Nothing worth keeping.
+        try:
+            notes.store.add(self.asked_text, note or answer[:300], answer, sources)
+        except OSError as error:
+            log.error("Notes: %s", type(error).__name__)
 
     def on_action(self, name: str) -> None:
         if not self.busy:
@@ -698,6 +731,8 @@ class Buddy(QObject):
             self.draft, self.quiet = "", False
             self.ask_to_send()
             return
+        if self.kind == ANSWER and self.draft:
+            self._learn(self.draft)
         if self.typing is not None:
             self.typing.put(None)
         elif self.interrupted:

@@ -125,6 +125,21 @@ architecture, and base it on what you have really read. Put labels in double quo
 as in a["Text (more)"], and keep it under about 20 boxes. Keep short answers simple.
 """
 
+_NOTE_PROMPT = """
+After an [[ANSWER]] that found something out, end with one last line that the user does \
+not see: [[NOTE]] and then one or two sentences, at most 50 words, with what is worth \
+knowing in ten days: names, state, numbers, decisions, what is still open, and what the \
+source does not contain. No passwords or keys. Leave it out after [[WRITE]], small talk, \
+opening something or preparing something.
+Your notes from earlier conversations may be below. Use them:
+- If they answer the question and their file is unchanged, answer from them straight \
+away, without find or read_file. Say in a few words that you read it on that date.
+- For more detail, use recall with the note number before reading a file again.
+- Read a file again only if it CHANGED, or if neither the note nor recall has the detail. \
+The note has its full path, so find is not needed.
+- Look up what changes by itself every time: tasks with my_tasks, and GitHub.
+"""
+
 _MEMORY_PROMPT = """
 What you remember about the user is below. Use it to match their style, understand \
 short requests and answer questions about them or their past requests. When they \
@@ -197,6 +212,36 @@ class ReplyParser:
         match = _MARKER.match(self._buffer)
         self.kind = match.group(1) if match else ANSWER
         return self._buffer[match.end():] if match else self._buffer
+
+
+class NoteFilter:
+    """Takes the hidden note off the end of a reply while it is streaming."""
+
+    _MARK = "[[NOTE]]"
+    _MAYBE = re.compile(r"\s*(\[(\[(N(O(T(E(\])?)?)?)?)?)?)?$")  # The start of the mark.
+
+    def __init__(self) -> None:
+        self.note = ""
+        self._found = False
+        self._held = ""
+
+    def feed(self, text: str) -> str:
+        if self._found:
+            self.note += text
+            return ""
+        text = self._held + text
+        place = text.find(self._MARK)
+        if place >= 0:
+            self._found, self._held = True, ""
+            self.note = text[place + len(self._MARK):]
+            return text[:place].rstrip()
+        cut = self._MAYBE.search(text).start()
+        self._held = text[cut:]
+        return text[:cut]
+
+    def finish(self) -> str:
+        held, self._held = self._held, ""
+        return held
 
 
 def _plain(text: str) -> str:
@@ -293,6 +338,7 @@ class BuddyAgent:
         self._model: dict | None = None
         self._cancelled = threading.Event()
         self._instructions = ""
+        self.sources: list[str] = []  # Files and pull requests read for this answer.
         self.on_action: Callable[[str], None] = lambda name: None
         self.on_step: Callable[[int, str, str], None] = lambda number, text, state: None
         self.on_message: Callable[[Outgoing], None] = lambda message: None
@@ -328,6 +374,8 @@ class BuddyAgent:
         if self._settings.actions:
             prompt += _ACTIONS_PROMPT + (_TERMINAL if self._settings.terminal else _NO_TERMINAL)
         prompt += _FORMAT_PROMPT + f"\nToday is {tasks.today()}.\n"
+        if self._settings.remember:
+            prompt += _NOTE_PROMPT
         if memory:
             prompt += _MEMORY_PROMPT.format(memory=memory)
         self._instructions = prompt
@@ -342,7 +390,8 @@ class BuddyAgent:
         if with_actions:
             tools = actions.as_tools(self.on_action, self._cancelled.is_set,
                                      self.on_message, self._settings.name,
-                                     self.on_step, self._settings.terminal)
+                                     self.on_step, self._settings.terminal,
+                                     self.sources.append)
             local = replace(local, custom_tools=tools)
         return Agent.create(
             AgentOptions(
@@ -385,10 +434,11 @@ class BuddyAgent:
         on_kind: Callable[[str], None],
         on_text: Callable[[str], None],
         memory: str = "",
-    ) -> None:
-        """Send one message and stream the reply through the callbacks."""
+    ) -> str:
+        """Send one message and stream the reply through the callbacks. Returns its note."""
         self._cancelled.clear()
-        parser = ReplyParser()
+        self.sources.clear()
+        parser, notes = ReplyParser(), NoteFilter()
         announced = False
 
         def deliver(text: str) -> None:
@@ -402,20 +452,20 @@ class BuddyAgent:
                 on_text(text)
 
         def on_delta(update) -> None:
-            nonlocal parser, announced
+            nonlocal parser, notes, announced
             kind = getattr(update, "type", "")
             if kind == "text-delta":
-                deliver(parser.feed(update.text))
+                deliver(notes.feed(parser.feed(update.text)))
             elif kind == "tool-call-started" and parser.kind != WRITE:
                 # Anything said before an action was not the real reply yet.
-                parser, announced = ReplyParser(), False
+                parser, notes, announced = ReplyParser(), NoteFilter(), False
 
         try:
             with self._lock:
                 if self._agent is None:
                     self._agent = self._start_conversation(api_key, memory)
                 if self._cancelled.is_set():
-                    return
+                    return ""
                 images = [SDKImage.from_data(image, "image/jpeg")] if image else None
                 text = f"{context}\n\n{instruction}"
                 if self._instructions:
@@ -430,17 +480,20 @@ class BuddyAgent:
                 self._run = self._agent.send(message, SendOptions(on_delta=on_delta))
             result = self._run.wait()
             if self._cancelled.is_set():
-                return
+                return ""
+            self.usage = result.usage
             if result.status == "error":
                 raise BuddyError(
                     f"The model could not finish: {result.error_message or 'unknown error'}"
                 )
-            deliver(parser.finish())
+            deliver(notes.feed(parser.finish()) + notes.finish())
+            return notes.note.strip()
         except BuddyError:
             raise
         except (CursorAgentError, OSError) as error:
             if not self._cancelled.is_set():
                 raise _friendly(error) from error
+            return ""
         finally:
             self._run = None
 

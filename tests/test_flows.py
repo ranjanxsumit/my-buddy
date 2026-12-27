@@ -25,8 +25,9 @@ from PySide6.QtWidgets import QApplication  # noqa: E402
 from my_buddy import app as app_module  # noqa: E402
 from my_buddy import bar as bar_module  # noqa: E402
 from my_buddy import screen  # noqa: E402
-from my_buddy.agent import pick_model  # noqa: E402
+from my_buddy.agent import NoteFilter, pick_model  # noqa: E402
 from my_buddy.memory import Memory  # noqa: E402
+from my_buddy.notes import Notes  # noqa: E402
 from my_buddy.outgoing import Outgoing  # noqa: E402
 from my_buddy.settings import Settings  # noqa: E402
 from my_buddy.voice import PauseDetector, VoiceError  # noqa: E402
@@ -66,6 +67,7 @@ class Flows(unittest.TestCase):
     def setUp(self):
         folder = tempfile.TemporaryDirectory()
         self.addCleanup(folder.cleanup)
+        self.folder = folder.name
         config = Path(folder.name) / "config.json"
         self.front, self.typed = USER_WINDOW, ""
         self.target = screen.Target(USER_WINDOW, "Mail", "MAIL", True)
@@ -83,6 +85,7 @@ class Flows(unittest.TestCase):
             mock.patch.object(app_module, "BuddyAgent", FakeAgent),
             mock.patch.object(app_module, "Memory", lambda: Memory(Path(folder.name))),
             mock.patch.object(app_module, "CONFIG_PATH", config),
+            mock.patch.object(app_module.notes, "store", Notes(Path(folder.name))),
             mock.patch("my_buddy.settings.CONFIG_PATH", config),
             mock.patch.object(app_module.sign_in, "load_key", lambda: "key"),
             mock.patch.object(app_module.sign_in, "forget_key", mock.Mock()),
@@ -730,6 +733,55 @@ class Flows(unittest.TestCase):
         self.assertIn("kayak", memory.for_prompt("packing list for a kayak tour"))
         self.assertIn("kayak", memory.for_prompt("What do you know about me?"))
         self.assertIn("kayak", memory.for_prompt("what are my interests"))
+
+    def learn(self, question, note, sources=()):
+        def ask(agent, key, text, context, image, on_kind, on_text, memory=""):
+            agent.asked.append({"text": text, "memory": memory})
+            agent.sources = list(sources)
+            on_kind("ANSWER")
+            on_text(f"The long answer to: {text}")
+            return note
+
+        with mock.patch.object(FakeAgent, "ask", ask):
+            self.ask(question, "ANSWER", [])
+            self.wait(self.idle)
+        self.buddy.close()
+        return self.buddy.agent.asked[-1]["memory"]
+
+    def test_an_answer_is_known_in_a_later_conversation(self):
+        plan = Path(self.folder) / "garden plan.md"
+        plan.write_text("the plan", "utf-8")
+        self.learn("summarise our garden watering plan", "The garden plan has 4 phases.", [str(plan)])
+        for number in range(30):  # Ten days of other questions.
+            self.learn(f"song number {number}", f"Played song {number}.")
+        sent = self.learn("do I have a watering plan ready for the Garden task", "Yes.")
+        self.assertIn("The garden plan has 4 phases.", sent)
+        self.assertIn(f"{plan} (unchanged since)", sent)
+        self.assertNotIn("The long answer", sent)  # Only the short note is sent.
+        self.assertLess(sent.count("- note"), 8)
+        self.assertIn("The long answer to: summarise",
+                      app_module.notes.store.recall({"note": 1}))
+        os.utime(plan, (1, 1))
+        self.assertIn("(CHANGED since)", self.learn("the garden plan", "x"))
+        saved = (Path(self.folder) / "notes.bin").read_bytes()
+        self.assertNotIn(b"phases", saved)  # It is encrypted.
+        self.assertIn("4 phases", Notes(Path(self.folder)).text())
+
+    def test_nothing_is_learned_when_memory_is_off(self):
+        self.buddy.settings.remember = False
+        self.learn("a question", "A note.")
+        self.assertFalse((Path(self.folder) / "notes.bin").exists())
+
+    def test_the_note_is_never_shown_or_typed(self):
+        def run(pieces):
+            part = NoteFilter()
+            return "".join(map(part.feed, pieces)) + part.finish(), part.note.strip()
+
+        self.assertEqual(run(["Hello.\n\n[[NO", "TE]] It ", "said hello."]),
+                         ("Hello.", "It said hello."))
+        self.assertEqual(run(list("Hi\n[[NOTE]]x")), ("Hi", "x"))
+        for text in ("a [[b]] c\n", "x = a[", "list [N", "line\n\nline\n"):
+            self.assertEqual(run(list(text)), (text, ""))
 
     def test_memory_can_be_turned_off(self):
         self.buddy.settings.remember = False

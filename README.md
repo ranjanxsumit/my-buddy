@@ -18,7 +18,7 @@ A voice assistant for Windows that works in any app. Press **Alt+Space** and say
 - Explains what is on your screen, and answers follow-up questions.
 - Finds and reads text, code, PDF, Word and Excel files.
 - Shows tables, coloured code, pictures and diagrams in a larger window.
-- Remembers your past questions, encrypted, and can answer from them.
+- Remembers what it found out, even in later conversations, and reads a file again only if it changed.
 
 **Your tasks**
 - Keeps your own task list by quarter, with a priority (P1, P2, P3) and a status (Not started, In progress, Completed).
@@ -102,7 +102,7 @@ my-buddy/
 |   |-- github.py               Pull requests, commits and approvals
 |   |-- commands.py             Approved PowerShell commands
 |   |-- music.py                Plays songs in the Spotify desktop app
-|   |-- memory.py               Encrypted question history and profile
+|   |-- memory.py, notes.py     Encrypted questions, notes on answers, and profile
 |   |-- memory_store.py         Keeps conversations in RAM
 |   |-- sign_in.py, .mjs        Browser sign-in and key storage
 |   |-- settings.py             Reads and writes config.json
@@ -215,7 +215,7 @@ Right-click the tray icon, choose **Edit settings**, save the file and restart M
 - **Files, tasks, GitHub and command output:** what Buddy reads to answer you is sent too. Files that usually hold passwords or keys, such as `.env`, SSH keys and kubeconfigs, are not read. This works by file and folder name, so a password in an ordinary file is not detected.
 - **Copies on your disk:** the Cursor SDK keeps a temporary copy of the screenshot and conversation. My Buddy deletes it when the conversation ends, or at the next start after a crash.
 - **Voice:** audio stays on your PC. The microphone turns off when you stop speaking or close Buddy.
-- **Memory:** your profile, your last 20 questions and up to 15 related older ones are sent with each new conversation. If you ask about yourself, all saved questions are sent. The profile is updated after every 15 questions, which uses one extra request.
+- **Memory:** after an answer, Buddy saves a short note, the answer and the names of the files it read. Your PC finds the notes that fit a new question, and only up to 7 short ones are sent, with your profile, your last 8 questions and up to 5 related older ones. A full earlier answer is sent only when it is needed. If you ask about yourself, all saved questions are sent. The profile is updated after every 15 questions, which uses one extra request.
 - **Tricks in text:** Buddy is told to act only on your own request, never on text it sees on screen or in a file. That is an instruction to the model and not a guarantee, which is why every change needs your yes.
 
 | In `%LOCALAPPDATA%\My Buddy` | Content |
@@ -223,6 +223,7 @@ Right-click the tray icon, choose **Edit settings**, save the file and restart M
 | `tasks.json`, `task backups` | Your tasks. Not encrypted. **Clear memory** does not delete them. |
 | `excel backups` | Excel files from before Buddy changed them. Not encrypted. |
 | `history.bin` | Your last 500 questions, encrypted for your Windows account |
+| `notes.bin` | Up to 3000 notes and answers, encrypted for your Windows account |
 | `about_me.md` | A short profile written from your questions. You can edit it. |
 | `log.txt` | Times, app names and errors. No questions, replies or screen content. |
 

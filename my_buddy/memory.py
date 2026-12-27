@@ -1,7 +1,7 @@
 """What Buddy remembers about the user.
 
-Only the user's own questions are saved: never screenshots, on-screen text or
-replies. The history is encrypted for the current Windows account. The profile
+The user's own questions are saved here, and notes about the answers in notes.py.
+Screenshots are never saved. The history is encrypted for the current Windows account. The profile
 is a plain text file, so the user can read it and correct it.
 """
 
@@ -18,8 +18,8 @@ from pathlib import Path
 
 FOLDER = Path(os.environ["LOCALAPPDATA"]) / "My Buddy"
 KEEP = 500
-RECENT = 20
-RELATED = 15
+RECENT = 8  # Few, because notes.py knows more about earlier answers.
+RELATED = 5
 PROFILE_EVERY = 15
 MAX_PROFILE = 4000
 
@@ -65,6 +65,15 @@ def _dpapi(function, data: bytes) -> bytes:
         return ctypes.string_at(result.data, result.size)
     finally:
         _kernel32.LocalFree(result.data)
+
+
+def protect(data: bytes) -> bytes:
+    """Encrypt for the current Windows account."""
+    return _dpapi(_crypt32.CryptProtectData, data)
+
+
+def unprotect(data: bytes) -> bytes:
+    return _dpapi(_crypt32.CryptUnprotectData, data)
 
 
 class Memory:

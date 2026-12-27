@@ -49,6 +49,7 @@ def main() -> int:
     folder = Path(tempfile.mkdtemp(prefix="my-buddy-check-"))
     settings.CONFIG_PATH = app_module.CONFIG_PATH = folder / "config.json"
     app_module.Memory = lambda: Memory(folder)
+    app_module.notes.store = app_module.notes.Notes(folder)
     app_module.sign_in.load_key = lambda: "not used"
 
     class FakeAgent:
